@@ -117,6 +117,9 @@ fn handle_hotkeys_and_step(
     if keys.just_pressed(KeyCode::KeyN) {
         world.toggle_noise();
     }
+    if keys.just_pressed(KeyCode::KeyL) {
+        world.toggle_lidar_viz();
+    }
     if keys.just_pressed(KeyCode::Space) {
         world.paused = !world.paused;
         world.show_toast(if world.paused { "PAUSED" } else { "RESUMED" }, 1.6);
@@ -403,9 +406,18 @@ fn draw_ui_hud(
                     );
                     row(
                         "QNX RTT",
+                        format!("p50 {:.0} | p95 {:.0} us", rtt.p50_us, rtt.p95_us),
+                        if rtt.p95_us < 5000.0 {
+                            egui::Color32::from_rgb(52, 211, 153)
+                        } else {
+                            egui::Color32::GOLD
+                        },
+                    );
+                    row(
+                        "QNX IPC",
                         format!(
-                            "p50 {:.0} us | WD {}",
-                            rtt.p50_us,
+                            "{} us | WD {}",
+                            world.last_adas.qnx_proc_us,
                             if world.last_adas.watchdog_ok {
                                 "OK"
                             } else {
@@ -418,6 +430,42 @@ fn draw_ui_hud(
                             egui::Color32::RED
                         },
                     );
+                    let total_crc_errs = world.qnx.crc_errors + world.qnx.gateway_crc_errors;
+                    row(
+                        "Wire CRC",
+                        if total_crc_errs == 0 && !world.last_adas.crc_fault {
+                            "CRC OK (0 ERR)".to_string()
+                        } else {
+                            format!("CRC ERR ({})", total_crc_errs)
+                        },
+                        if total_crc_errs == 0 && !world.last_adas.crc_fault {
+                            egui::Color32::from_rgb(52, 211, 153)
+                        } else {
+                            egui::Color32::RED
+                        },
+                    );
+                    ui.label(
+                        egui::RichText::new("Perception")
+                            .size(12.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.horizontal(|ui| {
+                        let is_lidar = world.config.perception_mode
+                            == crate::config::PerceptionMode::Lidar;
+                        let btn_label = if is_lidar {
+                            format!(
+                                "LiDAR | Tracked: {} ({:.0}us)",
+                                world.last_adas.tracked_objects,
+                                world.last_lidar.last_raycast_us
+                            )
+                        } else {
+                            format!("GT Mode | Tracked: {}", world.last_adas.tracked_objects)
+                        };
+                        if ui.small_button(btn_label).clicked() {
+                            world.toggle_perception();
+                        }
+                    });
+                    ui.end_row();
                 });
 
             ui.add_space(10.0);
@@ -465,8 +513,9 @@ fn draw_ui_hud(
                 "[C] Free Cruise     [G] New Map/Scene",
                 "[P] Profile         [W] Wet/Dry",
                 "[T] Traffic Jam     [J] Jaywalker",
-                "[N] Radar Noise     [SPACE] Pause",
-                "[R] Export Report   [Q/ESC] Quit",
+                "[N] Sensor Noise    [L] LiDAR Viz",
+                "[SPACE] Pause       [R] Export Report",
+                "[Q/ESC] Quit",
             ] {
                 ui.label(
                     egui::RichText::new(line)

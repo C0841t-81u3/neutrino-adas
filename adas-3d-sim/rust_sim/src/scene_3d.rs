@@ -4,6 +4,7 @@
 
 use crate::config::{ViewMode, LANE_WIDTH_M};
 use crate::coordinate_mapper::{forward_vec, normalize_angle_rad, right_vec};
+use crate::lidar::{LIDAR_CLOSE_ALERT_M, LIDAR_RAY_COUNT};
 use crate::render_setup::{to_bevy_pos, MainDriveCamera, SimWorldRes};
 use crate::road_network::{JunctionType, RoadFeatureKind, RoadNetwork, INTERSECTION_HALF_SIZE_M};
 use crate::simulation::SimWorld;
@@ -124,6 +125,9 @@ pub struct EgoBsmArc {
 pub struct FsdRibbonEntity;
 
 #[derive(Component)]
+pub struct LidarScanEntity;
+
+#[derive(Component)]
 pub struct StopBarEntity;
 
 #[derive(Component)]
@@ -139,6 +143,7 @@ pub struct DynamicPools {
     pub cones: Vec<Entity>,
     pub signals: Vec<(Entity, LightColor)>,
     pub ribbon_mesh: Option<Handle<Mesh>>,
+    pub lidar_mesh: Option<Handle<Mesh>>,
     pub cam_initialized: bool,
     pub cam_pos: Vec3,
     pub cam_target: Vec3,
@@ -159,6 +164,7 @@ impl Plugin for Scene3dPlugin {
                     rebuild_static_world_on_map_change,
                     sync_ego_lights_and_overlays,
                     sync_ego_and_fsd_ribbon,
+                    sync_lidar_visuals,
                     sync_npcs_peds_cyclists,
                     sync_cones_and_signals,
                     update_chunk_visibility_and_ground,
@@ -380,6 +386,28 @@ fn setup_assets_and_ego(
         Mesh3d(rib_handle),
         MeshMaterial3d(mat_ribbon),
         Transform::IDENTITY,
+        NoFrustumCulling,
+    ));
+
+    // Batched 180-ray 360-deg Live LiDAR Scan LineList mesh (1 draw call for 60 FPS Intel HD)
+    let mat_lidar = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        cull_mode: None,
+        ..default()
+    });
+    let lidar_handle = meshes.add(Mesh::new(
+        PrimitiveTopology::LineList,
+        RenderAssetUsages::default(),
+    ));
+    pools.lidar_mesh = Some(lidar_handle.clone());
+    commands.spawn((
+        LidarScanEntity,
+        Mesh3d(lidar_handle),
+        MeshMaterial3d(mat_lidar),
+        Transform::IDENTITY,
+        Visibility::Visible,
         NoFrustumCulling,
     ));
 
@@ -1613,6 +1641,82 @@ fn sync_ego_and_fsd_ribbon(
             *gvis = Visibility::Visible;
         } else {
             *gvis = Visibility::Hidden;
+        }
+    }
+}
+
+fn build_lidar_scan_mesh(world: &SimWorld) -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(LIDAR_RAY_COUNT * 4);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(LIDAR_RAY_COUNT * 4);
+    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(LIDAR_RAY_COUNT * 4);
+    let mut indices: Vec<u32> = Vec::with_capacity(LIDAR_RAY_COUNT * 4);
+
+    let y_ray = 0.72;
+    let origin = to_bevy_pos(world.ego.x, y_ray, world.ego.z);
+    let sin_h = world.ego.heading.sin();
+    let cos_h = world.ego.heading.cos();
+
+    for i in 0..LIDAR_RAY_COUNT {
+        let (df, dl) = world.lidar.ray_dir(i);
+        let dir_x = df * sin_h + dl * cos_h;
+        let dir_z = df * cos_h - dl * sin_h;
+        let r_m = world.last_lidar.ranges_m[i];
+
+        if r_m.is_finite() {
+            let hit = to_bevy_pos(world.ego.x + dir_x * r_m, y_ray, world.ego.z + dir_z * r_m);
+            let col = if r_m < LIDAR_CLOSE_ALERT_M {
+                [1.0, 0.14, 0.12, 0.92] // Critical close return (< 15 m) -> Red
+            } else {
+                [0.06, 0.95, 0.68, 0.68] // Normal return -> Cyan-Green
+            };
+            let base = positions.len() as u32;
+            positions.push([origin.x, origin.y, origin.z]);
+            positions.push([hit.x, hit.y, hit.z]);
+            // Crisp vertical hit marker tick (+0.45 m) for clear visibility in 3D & 2D views
+            positions.push([hit.x, y_ray - 0.15, hit.z]);
+            positions.push([hit.x, y_ray + 0.40, hit.z]);
+            normals.extend_from_slice(&[[0.0, 1.0, 0.0]; 4]);
+            colors.extend_from_slice(&[col, col, col, col]);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base + 3]);
+        } else if (i & 1) == 0 {
+            // Subtle alternate sweep ring guides out to 14 m when no return is present
+            let tip = to_bevy_pos(world.ego.x + dir_x * 14.0, y_ray, world.ego.z + dir_z * 14.0);
+            let col = [0.10, 0.68, 0.85, 0.14];
+            let base = positions.len() as u32;
+            positions.push([origin.x, origin.y, origin.z]);
+            positions.push([tip.x, tip.y, tip.z]);
+            normals.extend_from_slice(&[[0.0, 1.0, 0.0]; 2]);
+            colors.extend_from_slice(&[col, col]);
+            indices.extend_from_slice(&[base, base + 1]);
+        }
+    }
+
+    let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn sync_lidar_visuals(
+    world_res: Res<SimWorldRes>,
+    pools: Res<DynamicPools>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut q_lidar: Query<&mut Visibility, With<LidarScanEntity>>,
+) {
+    let world = &world_res.0;
+    let Ok(mut vis) = q_lidar.get_single_mut() else {
+        return;
+    };
+    if !world.config.show_lidar {
+        *vis = Visibility::Hidden;
+        return;
+    }
+    *vis = Visibility::Visible;
+    if let Some(ref handle) = pools.lidar_mesh {
+        if let Some(mesh) = meshes.get_mut(handle) {
+            *mesh = build_lidar_scan_mesh(world);
         }
     }
 }
