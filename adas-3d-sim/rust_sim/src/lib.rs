@@ -2,9 +2,11 @@
 
 pub mod config;
 pub mod coordinate_mapper;
+pub mod lidar;
 pub mod map_overlay;
 pub mod perception;
 pub mod physics;
+pub mod protocol;
 pub mod qnx_client;
 pub mod recorder;
 pub mod render_setup;

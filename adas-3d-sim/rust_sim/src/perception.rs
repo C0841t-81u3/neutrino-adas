@@ -129,61 +129,9 @@ impl PerceptionEngine {
         }
 
         // 3. Match forward Traffic Light approach along ego's travel corridor (< 75 m)
-        let mut best_hud_fwd = f32::INFINITY;
-        let mut best_stop_fwd = f32::INFINITY;
-        let mut best_stop: Option<Candidate> = None;
-
-        for (app, color, countdown) in director.iter_signals() {
-            let (fwd, lat) = project_relative(ego_x, ego_z, ego_heading, app.stop_x, app.stop_z);
-            if fwd < 1.0 || fwd > 75.0 || lat.abs() > 8.5 {
-                continue;
-            }
-            let dh = normalize_angle_rad(app.heading - ego_heading).abs();
-            if dh > 45.0f32.to_radians() {
-                continue;
-            }
-            if fwd < best_hud_fwd {
-                best_hud_fwd = fwd;
-                self.last_signal_hud = Some(SignalHudInfo {
-                    color,
-                    distance_m: fwd,
-                    countdown_s: countdown,
-                });
-            }
-
-            if matches!(color, LightColor::Red | LightColor::Yellow) {
-                // Dilemma-zone filter for late Yellow lights
-                if color == LightColor::Yellow {
-                    let stop_dist = (ego_speed * ego_speed) / (2.0 * 3.5);
-                    if fwd < stop_dist + 2.5 {
-                        continue;
-                    }
-                }
-                if fwd < best_stop_fwd {
-                    best_stop_fwd = fwd;
-                    let dx = app.stop_x - ego_x;
-                    let dz = app.stop_z - ego_z;
-                    let dist = (dx * dx + dz * dz).sqrt();
-                    // Project stop bar cleanly onto ego center axis ahead so ForwardRadar sees exact distance regardless of lane 0/1/2
-                    let bar_x = ego_x + fwd * sin_h;
-                    let bar_z = ego_z + fwd * cos_h;
-                    best_stop = Some(Candidate {
-                        obs: TelemetryObstacle {
-                            x: bar_x,
-                            z: bar_z,
-                            speed: 0.0,
-                            vx: 0.0,
-                            vz: 0.0,
-                            obs_type: 3,
-                        },
-                        dist,
-                        azimuth: ego_heading,
-                    });
-                }
-            }
-        }
-
-        if let Some(stop_cand) = best_stop {
+        if let Some(stop_cand) =
+            self.collect_stop_line(director, ego_x, ego_z, ego_heading, ego_speed)
+        {
             self.last_stop_line = Some(stop_cand.obs);
             cands.push(stop_cand);
         }
@@ -229,5 +177,92 @@ impl PerceptionEngine {
             out.push(c.obs);
         }
         out
+    }
+
+    /// Scan ONLY V2I/camera traffic light stop-line signals (obs_type == 3) and update HUD info.
+    /// Used in Pure-LiDAR mode so zero ground-truth actors are ever leaked to QNX.
+    pub fn scan_signals_only(
+        &mut self,
+        director: &TrafficDirector,
+        ego_x: f32,
+        ego_z: f32,
+        ego_heading: f32,
+        ego_speed: f32,
+    ) -> Vec<TelemetryObstacle> {
+        self.last_signal_hud = None;
+        self.last_stop_line = None;
+        if let Some(stop_cand) =
+            self.collect_stop_line(director, ego_x, ego_z, ego_heading, ego_speed)
+        {
+            self.last_stop_line = Some(stop_cand.obs);
+            vec![stop_cand.obs]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn collect_stop_line(
+        &mut self,
+        director: &TrafficDirector,
+        ego_x: f32,
+        ego_z: f32,
+        ego_heading: f32,
+        ego_speed: f32,
+    ) -> Option<Candidate> {
+        let sin_h = ego_heading.sin();
+        let cos_h = ego_heading.cos();
+        let mut best_hud_fwd = f32::INFINITY;
+        let mut best_stop_fwd = f32::INFINITY;
+        let mut best_stop: Option<Candidate> = None;
+
+        for (app, color, countdown) in director.iter_signals() {
+            let (fwd, lat) = project_relative(ego_x, ego_z, ego_heading, app.stop_x, app.stop_z);
+            if fwd < 1.0 || fwd > 75.0 || lat.abs() > 8.5 {
+                continue;
+            }
+            let dh = normalize_angle_rad(app.heading - ego_heading).abs();
+            if dh > 45.0f32.to_radians() {
+                continue;
+            }
+            if fwd < best_hud_fwd {
+                best_hud_fwd = fwd;
+                self.last_signal_hud = Some(SignalHudInfo {
+                    color,
+                    distance_m: fwd,
+                    countdown_s: countdown,
+                });
+            }
+
+            if matches!(color, LightColor::Red | LightColor::Yellow) {
+                // Dilemma-zone filter for late Yellow lights
+                if color == LightColor::Yellow {
+                    let stop_dist = (ego_speed * ego_speed) / (2.0 * 3.5);
+                    if fwd < stop_dist + 2.5 {
+                        continue;
+                    }
+                }
+                if fwd < best_stop_fwd {
+                    best_stop_fwd = fwd;
+                    let dx = app.stop_x - ego_x;
+                    let dz = app.stop_z - ego_z;
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    let bar_x = ego_x + fwd * sin_h;
+                    let bar_z = ego_z + fwd * cos_h;
+                    best_stop = Some(Candidate {
+                        obs: TelemetryObstacle {
+                            x: bar_x,
+                            z: bar_z,
+                            speed: 0.0,
+                            vx: 0.0,
+                            vz: 0.0,
+                            obs_type: 3,
+                        },
+                        dist,
+                        azimuth: ego_heading,
+                    });
+                }
+            }
+        }
+        best_stop
     }
 }

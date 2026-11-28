@@ -92,6 +92,36 @@ impl DriveProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerceptionMode {
+    Lidar,
+    GroundTruth,
+}
+
+impl PerceptionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PerceptionMode::Lidar => "LIDAR",
+            PerceptionMode::GroundTruth => "GT",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            PerceptionMode::Lidar => PerceptionMode::GroundTruth,
+            PerceptionMode::GroundTruth => PerceptionMode::Lidar,
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "lidar" => Some(PerceptionMode::Lidar),
+            "gt" | "ground-truth" | "ground_truth" => Some(PerceptionMode::GroundTruth),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for DriveProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
@@ -111,6 +141,8 @@ pub struct SimConfig {
     pub noise: bool,
     pub wet_surface: bool,
     pub detection_radius_m: f32,
+    pub perception_mode: PerceptionMode,
+    pub show_lidar: bool,
     pub report_prefix: String,
     pub scenarios_dir: String,
 }
@@ -129,6 +161,8 @@ impl Default for SimConfig {
             noise: false,
             wet_surface: false,
             detection_radius_m: 85.0,
+            perception_mode: PerceptionMode::Lidar,
+            show_lidar: true,
             report_prefix: "qnx_rust_scorecard".to_string(),
             scenarios_dir: "assets/scenarios".to_string(),
         }
@@ -171,7 +205,8 @@ impl SimConfig {
            --qnx-host <IP>          QNX 8.0 target IP address (default: 192.168.122.62)\n\
            --qnx-port <PORT>        QNX 8.0 TCP port (default: 9090)\n\
            --profile <chill|standard|hurry>  FSD driving profile (default: standard)\n\
-           --noise                  Enable seeded radar Gaussian noise & LOS occlusion\n\
+           --perception <lidar|gt>  Sensor mode: 360-deg LiDAR or ground-truth (default: lidar)\n\
+           --noise                  Enable seeded LiDAR/radar Gaussian noise (+/-0.05m)\n\
            --wet                    Start on low-friction wet asphalt (mu=0.55)\n\
            --scenarios-dir <PATH>   Directory of exported ScenarioNet JSONs (default: assets/scenarios)\n\
            --report-prefix <NAME>   Export filename prefix (default: qnx_rust_scorecard)\n\
@@ -237,6 +272,12 @@ impl SimConfig {
                     let val = args.get(i).ok_or("--profile requires chill|standard|hurry")?;
                     cfg.profile = DriveProfile::from_str_name(val)
                         .ok_or_else(|| format!("Invalid --profile '{}'", val))?;
+                }
+                "--perception" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("--perception requires lidar|gt")?;
+                    cfg.perception_mode = PerceptionMode::from_str_name(val)
+                        .ok_or_else(|| format!("Invalid --perception '{}'", val))?;
                 }
                 "--noise" => cfg.noise = true,
                 "--wet" => cfg.wet_surface = true,

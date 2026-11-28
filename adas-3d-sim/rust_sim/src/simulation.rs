@@ -1,8 +1,9 @@
 //! Pure-Rust closed-loop simulation kernel unifying RoadNetwork, VehiclePhysics,
 //! TrafficDirector, PerceptionEngine, QnxTcpClient, Point A->B navigation, and TelemetryRecorder.
 
-use crate::config::{MapMode, SimConfig, DT_60HZ};
+use crate::config::{MapMode, PerceptionMode, SimConfig, DT_60HZ};
 use crate::coordinate_mapper::project_relative;
+use crate::lidar::{LidarScan, VirtualLidar};
 use crate::perception::{PerceptionEngine, SignalHudInfo};
 use crate::physics::VehiclePhysics;
 use crate::qnx_client::{AdasOutput, QnxTcpClient, RttStats, TelemetryObstacle, TelemetryPacket};
@@ -30,6 +31,7 @@ pub struct SimWorld {
     pub ego: VehiclePhysics,
     pub traffic: TrafficDirector,
     pub perception: PerceptionEngine,
+    pub lidar: VirtualLidar,
     pub qnx: QnxTcpClient,
     pub recorder: TelemetryRecorder,
 
@@ -49,6 +51,7 @@ pub struct SimWorld {
     pub last_adas: AdasOutput,
     pub last_cue: RouteCue,
     pub last_obs: Vec<TelemetryObstacle>,
+    pub last_lidar: LidarScan,
     pub toast: Option<(String, Instant)>,
 
     stuck_timer_s: f32,
@@ -119,6 +122,8 @@ impl SimWorld {
             }
         };
 
+        let mut lidar = VirtualLidar::new(config.noise, config.seed);
+        let last_lidar = lidar.scan(&traffic, ego.x, ego.z, ego.heading);
         let perception = PerceptionEngine::new(config.detection_radius_m, config.noise, config.seed);
         let mut qnx = QnxTcpClient::new(
             config.qnx_host.clone(),
@@ -143,6 +148,7 @@ impl SimWorld {
             ego,
             traffic,
             perception,
+            lidar,
             qnx,
             recorder,
             active_edges,
@@ -159,6 +165,7 @@ impl SimWorld {
             last_adas: AdasOutput::default(),
             last_cue: initial_cue,
             last_obs: Vec::new(),
+            last_lidar,
             toast: None,
             stuck_timer_s: 0.0,
             false_aeb_count: 0,
@@ -208,6 +215,7 @@ impl SimWorld {
             self.traffic.reset_for_waymo();
             self.traffic.load_waymo_frame(sc, &self.net, 0.0);
             self.perception.reseed(next_seed);
+            self.lidar.reseed(next_seed);
             self.recorder
                 .on_new_map(next_seed, self.net.grand_tour_length_m as f64, completed_previous);
             let _ = self.qnx.connect();
@@ -372,9 +380,27 @@ impl SimWorld {
     pub fn toggle_noise(&mut self) {
         self.config.noise = !self.config.noise;
         self.perception.noise_enabled = self.config.noise;
+        self.lidar.noise_enabled = self.config.noise;
         self.show_toast(
-            format!("Radar Noise: {}", if self.config.noise { "ON" } else { "OFF" }),
+            format!("Sensor Noise: {}", if self.config.noise { "ON (+/-0.05m)" } else { "OFF" }),
             2.2,
+        );
+    }
+
+    pub fn toggle_perception(&mut self) {
+        self.config.perception_mode = self.config.perception_mode.toggle();
+        let mode_label = match self.config.perception_mode {
+            PerceptionMode::Lidar => "360-deg Virtual LiDAR + QNX Kalman",
+            PerceptionMode::GroundTruth => "Ground-Truth Obstacles (Debug)",
+        };
+        self.show_toast(format!("Perception: {}", mode_label), 2.5);
+    }
+
+    pub fn toggle_lidar_viz(&mut self) {
+        self.config.show_lidar = !self.config.show_lidar;
+        self.show_toast(
+            format!("LiDAR Rays Overlay: {}", if self.config.show_lidar { "ON" } else { "OFF" }),
+            2.0,
         );
     }
 
@@ -453,13 +479,28 @@ impl SimWorld {
             }
         }
 
-        self.last_obs = self.perception.scan(
-            &self.traffic,
-            self.ego.x,
-            self.ego.z,
-            self.ego.heading,
-            self.ego.speed,
-        );
+        self.last_lidar = self
+            .lidar
+            .scan(&self.traffic, self.ego.x, self.ego.z, self.ego.heading);
+
+        let use_lidar = self.config.perception_mode == PerceptionMode::Lidar;
+        self.last_obs = if use_lidar {
+            self.perception.scan_signals_only(
+                &self.traffic,
+                self.ego.x,
+                self.ego.z,
+                self.ego.heading,
+                self.ego.speed,
+            )
+        } else {
+            self.perception.scan(
+                &self.traffic,
+                self.ego.x,
+                self.ego.z,
+                self.ego.heading,
+                self.ego.speed,
+            )
+        };
 
         self.seq += 1;
         let pkt = TelemetryPacket {
@@ -486,6 +527,12 @@ impl SimWorld {
             seq: self.seq,
             drive_profile: self.config.profile.id(),
             obs: &self.last_obs,
+            has_lidar: use_lidar,
+            lidar_ranges_mm: if use_lidar {
+                Some(&self.last_lidar.ranges_mm)
+            } else {
+                None
+            },
         };
 
         let adas_out = self.qnx.send_telemetry(&pkt);
