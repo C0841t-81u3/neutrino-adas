@@ -1,9 +1,10 @@
 //! Comprehensive unit, integration, pro-driver QNX accuracy, and performance tests.
 
-use qnx_rust_sim::config::{MapMode, SimConfig, DT_60HZ, MU_DRY, MU_WET, WHEELBASE_M};
+use qnx_rust_sim::config::{MapMode, PerceptionMode, SimConfig, DT_60HZ, MU_DRY, MU_WET, WHEELBASE_M};
 use qnx_rust_sim::coordinate_mapper::{
     curved_corridor_offset, is_in_bsm_zone, normalize_angle_rad, project_relative,
 };
+use qnx_rust_sim::lidar::{VirtualLidar, LIDAR_RAY_COUNT};
 use qnx_rust_sim::map_overlay::MapViewport;
 use qnx_rust_sim::physics::VehiclePhysics;
 use qnx_rust_sim::road_network::{MegaMapGenerator, RoadNetwork};
@@ -330,7 +331,8 @@ fn test_qnx_smooth_acc_following_red_light_jaywalker_and_point_b() {
             !world.traffic.vehicles.is_empty(),
             "Expected traffic jam vehicles ahead"
         );
-        // Let slow lead vehicles flow steadily ~7.5 m/s so ACC settles behind them
+        // Let slow lead vehicles flow steadily ~7.5 m/s without static breakdown cones on the curve
+        world.traffic.cones.clear();
         for v in &mut world.traffic.vehicles {
             v.speed = 7.5;
             v.desired_speed = 7.5;
@@ -988,4 +990,503 @@ fn test_npc_intersection_yield_no_overlap() {
             d_j
         );
     }
+}
+
+#[test]
+fn test_binary_protocol_layout_and_crc32_vectors() {
+    use qnx_rust_sim::protocol::{
+        crc32_ieee, ActuatorFrame, BinaryObstacle, TelemetryFrame, ACTUATOR_FRAME_SIZE,
+        ACT_FLAG_WATCHDOG_OK, BINARY_ACTUATOR_MAGIC, BINARY_MAX_LIDAR_RAYS,
+        BINARY_MAX_OBSTACLES, BINARY_PROTOCOL_VERSION, BINARY_TELEMETRY_MAGIC,
+        TELEMETRY_FRAME_SIZE,
+    };
+    use qnx_rust_sim::qnx_client::QnxTcpClient;
+    use std::mem::{offset_of, size_of};
+
+    // Exact packed sizes & offsets matching qnx-adas-os/include/ipc/BinaryProtocol.hpp
+    assert_eq!(size_of::<BinaryObstacle>(), 29);
+    assert_eq!(size_of::<TelemetryFrame>(), TELEMETRY_FRAME_SIZE);
+    assert_eq!(TELEMETRY_FRAME_SIZE, 1376);
+    assert_eq!(size_of::<ActuatorFrame>(), ACTUATOR_FRAME_SIZE);
+    assert_eq!(ACTUATOR_FRAME_SIZE, 148);
+    assert_eq!(offset_of!(TelemetryFrame, obstacles), 82);
+    assert_eq!(offset_of!(TelemetryFrame, lidar_ray_count), 1010);
+    assert_eq!(offset_of!(TelemetryFrame, lidar_ranges_mm), 1012);
+    assert_eq!(offset_of!(TelemetryFrame, crc32), 1372);
+    assert_eq!(offset_of!(ActuatorFrame, tracked_objects), 19);
+    assert_eq!(offset_of!(ActuatorFrame, status_msg), 48);
+    assert_eq!(offset_of!(ActuatorFrame, crc32), 144);
+    assert_eq!(BINARY_MAX_OBSTACLES, 32);
+    assert_eq!(BINARY_MAX_LIDAR_RAYS, 180);
+
+    // IEEE 802.3 CRC-32 test vectors (verified against C++ BinaryProtocol.hpp)
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    assert_eq!(crc32_ieee(b"ADSB"), 0x7C3B_EB73);
+    assert_eq!(crc32_ieee(b"ADSR"), 0x618C_FB17);
+
+    // TelemetryFrame CRC-32 verify + 1-bit flip rejection
+    let mut tf = TelemetryFrame::default();
+    tf.seq = 42;
+    tf.speed = 13.5;
+    tf.finalize_crc();
+    assert_eq!({ tf.magic }, BINARY_TELEMETRY_MAGIC);
+    assert_eq!({ tf.version }, BINARY_PROTOCOL_VERSION);
+    assert!(tf.verify_crc());
+
+    let mut corrupted_tf = tf;
+    corrupted_tf.as_bytes_mut()[24] ^= 0x04;
+    assert!(!corrupted_tf.verify_crc());
+
+    // ActuatorFrame CRC-32 verify + client-side 1-bit flip rejection
+    let mut af = ActuatorFrame::default();
+    af.magic = BINARY_ACTUATOR_MAGIC;
+    af.flags = ACT_FLAG_WATCHDOG_OK;
+    af.ack_seq = 42;
+    af.throttle = 0.45;
+    af.finalize_crc();
+    assert!(af.verify_crc());
+
+    let mut client = QnxTcpClient::new("127.0.0.1", 19999, 450);
+    let ok_out = client.decode_actuator_bytes(af.as_bytes(), 42, 120.0);
+    assert!(ok_out.watchdog_ok && !ok_out.crc_fault);
+    assert_eq!(client.crc_errors, 0);
+
+    let mut bad_bytes = *af.as_bytes();
+    bad_bytes[20] ^= 0x01; // 1-bit flip in throttle
+    let bad_out = client.decode_actuator_bytes(&bad_bytes, 42, 120.0);
+    assert!(bad_out.crc_fault);
+    assert!(!bad_out.watchdog_ok);
+    assert_eq!(bad_out.brake, 1.0);
+    assert_eq!(client.crc_errors, 1);
+}
+
+#[test]
+fn test_qnx_binary_roundtrip_and_crc_corruption_rejection() {
+    use qnx_rust_sim::protocol::{
+        ActuatorFrame, TelemetryFrame, ACTUATOR_FRAME_SIZE, ACT_FLAG_CRC_FAULT,
+        ACT_FLAG_WATCHDOG_OK, FAULT_CRC_CONSECUTIVE, FAULT_CRC_SINGLE, FAULT_NONE,
+    };
+    use qnx_rust_sim::qnx_client::{QnxTcpClient, TelemetryObstacle, TelemetryPacket};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let _guard = QNX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Live binary round-trip via QnxTcpClient (brief warmup then sustained 600-frame benchmark)
+    let obs = [TelemetryObstacle {
+        x: 3.6,
+        z: 45.0,
+        speed: 11.0,
+        vx: 0.0,
+        vz: 11.0,
+        obs_type: 0,
+    }];
+    let make_pkt = |seq: u64| TelemetryPacket {
+        x: 3.6,
+        y: 0.0,
+        z: seq as f32 * 0.2,
+        speed: 10.0,
+        heading: 0.0,
+        steer_angle: 0.0,
+        current_lane: 1,
+        target_lane: 1,
+        has_route: 0,
+        ref_x: 0.0,
+        ref_z: 0.0,
+        ref_heading: 0.0,
+        path_curvature: 0.0,
+        next_curvature: 0.0,
+        dist_to_goal: 99999.0,
+        turn_signal_hint: 0,
+        dist_to_next_turn: 999.0,
+        pre_turn_lane_hint: 0,
+        in_intersection: 0,
+        dt: 0.016,
+        seq,
+        drive_profile: 1,
+        obs: &obs,
+        has_lidar: false,
+        lidar_ranges_mm: None,
+    };
+
+    let mut warmup_client = QnxTcpClient::new("192.168.122.62", 9090, 450);
+    assert!(warmup_client.connect(), "QNX warmup connect failed");
+    for seq in 1u64..=120 {
+        let _ = warmup_client.send_telemetry(&make_pkt(seq));
+    }
+    warmup_client.disconnect();
+
+    let mut client = QnxTcpClient::new("192.168.122.62", 9090, 450);
+    assert!(
+        client.connect(),
+        "QNX 8.0 binary gateway must be reachable on 192.168.122.62:9090"
+    );
+
+    let mut max_qnx_proc_us = 0u32;
+    for seq in 1u64..=600 {
+        let pkt = make_pkt(seq);
+        let out = client.send_telemetry(&pkt);
+        assert_eq!(out.ack_seq, seq, "Binary ack_seq mismatch");
+        assert!(out.watchdog_ok, "Watchdog tripped during binary roundtrip");
+        assert!(!out.crc_fault, "Unexpected CRC fault on valid frame");
+        assert_eq!(out.active_fault_code, FAULT_NONE);
+        max_qnx_proc_us = max_qnx_proc_us.max(out.qnx_proc_us);
+    }
+    let stats = client.rtt_stats();
+    println!(
+        "[BINARY WIRE] samples={} p50={:.0}us p95={:.0}us max_qnx_proc={}us crc_errors={} gw_crc_errors={}",
+        stats.samples, stats.p50_us, stats.p95_us, max_qnx_proc_us, client.crc_errors, client.gateway_crc_errors
+    );
+    assert_eq!(client.crc_errors, 0);
+    assert_eq!(client.gateway_crc_errors, 0);
+    assert!(max_qnx_proc_us > 0, "Expected non-zero measured QNX IPC latency");
+    assert!(
+        stats.p50_us < 1000.0,
+        "Binary p50 RTT {:.1}us exceeded 1000us sub-millisecond budget",
+        stats.p50_us
+    );
+    client.disconnect();
+
+    // 2. Intentional 1-bit flip corruption test against live adas_gateway
+    let mut raw = TcpStream::connect("192.168.122.62:9090").expect("connect raw tcp");
+    raw.set_nodelay(true).unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+
+    let send_raw_and_read = |stream: &mut TcpStream, bytes: &[u8]| -> ActuatorFrame {
+        stream.write_all(bytes).unwrap();
+        let mut resp_buf = [0u8; ACTUATOR_FRAME_SIZE];
+        stream.read_exact(&mut resp_buf).unwrap();
+        let af = ActuatorFrame::from_bytes(&resp_buf);
+        assert!(af.verify_crc(), "Gateway reply ActuatorFrame CRC must be valid");
+        af
+    };
+
+    // Single 1-bit flip in payload
+    let mut tf1 = TelemetryFrame::default();
+    tf1.seq = 9001;
+    tf1.speed = 12.0;
+    tf1.finalize_crc();
+    let mut bad1 = *tf1.as_bytes();
+    bad1[24] ^= 0x01; // flip 1 bit in y field
+    let af1 = send_raw_and_read(&mut raw, &bad1);
+    assert_ne!({ af1.flags } & ACT_FLAG_CRC_FAULT, 0, "Gateway must flag CRC fault");
+    assert_eq!(af1.active_fault_code, FAULT_CRC_SINGLE);
+    assert_eq!({ af1.brake }, 1.0);
+    assert_eq!({ af1.throttle }, 0.0);
+
+    // Consecutive 1-bit flip in payload -> escalates fault & clears WATCHDOG_OK
+    let mut tf2 = TelemetryFrame::default();
+    tf2.seq = 9002;
+    tf2.speed = 12.0;
+    tf2.finalize_crc();
+    let mut bad2 = *tf2.as_bytes();
+    bad2[40] ^= 0x80; // flip 1 bit in steer_angle field
+    let af2 = send_raw_and_read(&mut raw, &bad2);
+    assert_ne!({ af2.flags } & ACT_FLAG_CRC_FAULT, 0);
+    assert_eq!(af2.active_fault_code, FAULT_CRC_CONSECUTIVE);
+    assert_eq!({ af2.flags } & ACT_FLAG_WATCHDOG_OK, 0);
+
+    // Immediate valid frame on the same socket -> gateway recovers cleanly with zero crash
+    let mut tf3 = TelemetryFrame::default();
+    tf3.seq = 9003;
+    tf3.speed = 10.0;
+    tf3.finalize_crc();
+    let t0 = Instant::now();
+    let af3 = send_raw_and_read(&mut raw, tf3.as_bytes());
+    let rtt_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    assert_eq!({ af3.ack_seq }, 9003);
+    assert_eq!({ af3.flags } & ACT_FLAG_CRC_FAULT, 0);
+    assert_ne!({ af3.flags } & ACT_FLAG_WATCHDOG_OK, 0);
+    assert_eq!(af3.active_fault_code, FAULT_NONE);
+    println!("[CRC-32 CORRUPTION TEST] single=fault({}) consec=fault({}) valid_recovery_rtt={:.0}us", af1.active_fault_code, af2.active_fault_code, rtt_us);
+}
+
+#[test]
+fn test_virtual_lidar_raycast_accuracy_and_perf() {
+    use qnx_rust_sim::protocol::BINARY_LIDAR_NO_RETURN;
+    use qnx_rust_sim::traffic::{DriverStyle, NpcVehicle, TrafficDirector, VehicleClass};
+
+    let net = MegaMapGenerator::generate(1000);
+    let mut lidar = VirtualLidar::new(false, 42);
+
+    // 1. Geometric accuracy: Sedan at 18.0 m dead ahead (half_len = 2.25 m -> rear bumper = 15.75 m)
+    let mut dir = TrafficDirector::new(1000, 0.0, &net);
+    dir.vehicles.clear();
+    dir.pedestrians.clear();
+    dir.cyclists.clear();
+    dir.cones.clear();
+    dir.vehicles.push(NpcVehicle {
+        id: 1,
+        edge_id: net.grand_tour_edges[0],
+        s: 20.0,
+        lane_id: 1,
+        lane_f: 1.0,
+        speed: 0.0,
+        desired_speed: 0.0,
+        class: VehicleClass::Sedan,
+        style: DriverStyle::Normal,
+        x: 0.0,
+        z: 18.0,
+        heading: 0.0,
+        color_rgb: (100, 120, 140),
+        hold_timer_s: 0.0,
+        lc_cooldown_s: 5.0,
+        lifetime_s: 0.0,
+        is_temp_event: false,
+    });
+    // Distant vehicle beyond 65.534 m wire range (rear bumper at 72.75 m)
+    dir.vehicles.push(NpcVehicle {
+        id: 2,
+        edge_id: net.grand_tour_edges[0],
+        s: 75.0,
+        lane_id: 2,
+        lane_f: 2.0,
+        speed: 0.0,
+        desired_speed: 0.0,
+        class: VehicleClass::Sedan,
+        style: DriverStyle::Normal,
+        x: 75.0,
+        z: 0.0,
+        heading: std::f32::consts::FRAC_PI_2,
+        color_rgb: (100, 120, 140),
+        hold_timer_s: 0.0,
+        lc_cooldown_s: 5.0,
+        lifetime_s: 0.0,
+        is_temp_event: false,
+    });
+
+    let scan = lidar.scan(&dir, 0.0, 0.0, 0.0);
+    assert!(
+        (scan.ranges_m[0] - 15.75).abs() < 0.05,
+        "Ray 0 expected ~15.75 m rear bumper hit, got {:.3} m",
+        scan.ranges_m[0]
+    );
+    assert!((scan.ranges_mm[0] as f32 - 15750.0).abs() < 50.0);
+    assert!(
+        (scan.ranges_m[45] - 72.75).abs() < 0.08,
+        "Ray 45 (+90 deg) expected ~72.75 m visual hit, got {:.3} m",
+        scan.ranges_m[45]
+    );
+    assert_eq!(
+        scan.ranges_mm[45], BINARY_LIDAR_NO_RETURN,
+        "Ranges > 65.534 m must encode as 0xFFFF no-return on wire"
+    );
+
+    // 2. Dense-traffic 200-frame raycast latency benchmark (< 0.25 ms / frame)
+    let mut dense = TrafficDirector::new(1000, 0.30, &net);
+    dense.rebuild_for_network(1000, 0.30, &net, (0.0, 0.0));
+    let p0 = net.edges[net.grand_tour_edges[0]].sample_ref(20.0);
+    // Warm up caches
+    for _ in 0..10 {
+        let _ = lidar.scan(&dense, p0.0, p0.1, p0.2);
+    }
+
+    let t0 = Instant::now();
+    let mut total_hits = 0usize;
+    for _ in 0..200 {
+        let s = lidar.scan(&dense, p0.0, p0.1, p0.2);
+        total_hits += s.hit_count;
+    }
+    let avg_ms = (t0.elapsed().as_secs_f64() * 1000.0) / 200.0;
+    println!(
+        "[LIDAR PERF] {} rays avg={:.4} ms/frame (total_hits={})",
+        LIDAR_RAY_COUNT, avg_ms, total_hits
+    );
+    assert!(total_hits > 0);
+    assert!(
+        avg_ms < 0.25,
+        "VirtualLidar avg raycast time {:.4} ms exceeded 0.25 ms budget",
+        avg_ms
+    );
+}
+
+#[test]
+fn test_qnx_pure_lidar_e2e_navigation_and_hazards() {
+    use qnx_rust_sim::traffic::{DriverStyle, NpcVehicle, VehicleClass};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    if TcpStream::connect_timeout(&"192.168.122.62:9090".parse().unwrap(), Duration::from_millis(300))
+        .is_err()
+    {
+        panic!("QNX VM at 192.168.122.62:9090 is required for test_qnx_pure_lidar_e2e_navigation_and_hazards");
+    }
+
+    let _guard = QNX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Helper: create clean Pure-LiDAR SimWorld (PerceptionMode::Lidar sends ZERO GT obstacles)
+    let make_lidar_world = |density: f32, disable_random: bool| {
+        let mut cfg = SimConfig::default();
+        cfg.map_mode = MapMode::Mega10km;
+        cfg.seed = 1000;
+        cfg.traffic_density = density;
+        cfg.perception_mode = PerceptionMode::Lidar;
+        let w = SimWorld::new(cfg, disable_random);
+        assert!(w.qnx.connected, "Expected live QNX TCP connection");
+        assert_eq!(w.config.perception_mode, PerceptionMode::Lidar);
+        w
+    };
+
+    // 1. Pure-LiDAR Mega-10km 1200-tick dense autonomous cruise (0 collisions, RMS < 0.15 m, QNX tracking active)
+    let mut world = make_lidar_world(0.45, true);
+    let mut max_tracked = 0u8;
+    for _ in 0..1200 {
+        world.tick_fixed(DT_60HZ);
+        assert!(
+            world.last_obs.iter().all(|o| o.obs_type == 3),
+            "Pure-LiDAR mode must never send GT vehicles/pedestrians in TelemetryFrame.obs"
+        );
+        max_tracked = max_tracked.max(world.last_adas.tracked_objects);
+        assert!(world.last_adas.watchdog_ok, "Watchdog tripped during Pure-LiDAR cruise");
+    }
+    let rms = world.recorder.rms_lateral_error_m();
+    println!(
+        "[PURE LIDAR CRUISE] odom={:.1}m rms_lat={:.4}m collisions={} max_tracked={}",
+        world.recorder.cumulative_odometer_m, rms, world.collision_count, max_tracked
+    );
+    assert_eq!(world.collision_count, 0, "Collision during Pure-LiDAR cruise");
+    assert!(rms < 0.15, "RMS lateral error {:.4}m >= 0.15m in Pure-LiDAR cruise", rms);
+    assert!(max_tracked >= 1, "QNX Kalman tracker detected 0 LiDAR objects during dense cruise");
+    world.qnx.disconnect();
+
+    // 2. Pure-LiDAR ACC following behind a slower vehicle (tracked purely via LiDAR + Kalman)
+    let mut acc_world = make_lidar_world(0.0, true);
+    acc_world.traffic.vehicles.clear();
+    acc_world.traffic.pedestrians.clear();
+    acc_world.traffic.cyclists.clear();
+    acc_world.traffic.cones.clear();
+    acc_world.traffic.signals.clear();
+    acc_world.ego.speed = 13.0;
+    let lead_s = acc_world.current_s_on_edge + 26.0;
+    let eid = acc_world.active_edges[acc_world.route_cursor];
+    let (lx, lz, lh, _) = acc_world.net.edges[eid].sample_at(lead_s, 0.0);
+    acc_world.traffic.vehicles.push(NpcVehicle {
+        id: 101,
+        edge_id: eid,
+        s: lead_s,
+        lane_id: 1,
+        lane_f: 1.0,
+        speed: 6.0,
+        desired_speed: 6.0,
+        class: VehicleClass::Sedan,
+        style: DriverStyle::Normal,
+        x: lx,
+        z: lz,
+        heading: lh,
+        color_rgb: (100, 140, 200),
+        hold_timer_s: 0.0,
+        lc_cooldown_s: 99.0,
+        lifetime_s: 0.0,
+        is_temp_event: false,
+    });
+
+    let mut saw_acc_mode = false;
+    let mut min_lead_dist = 999.0f32;
+    for _ in 0..240 {
+        // Keep lead vehicle excluded from lane-changing while advancing cleanly down its lane
+        if let Some(v) = acc_world.traffic.vehicles.get_mut(0) {
+            v.lc_cooldown_s = 99.0;
+        }
+        acc_world.tick_fixed(DT_60HZ);
+        assert!(acc_world.last_obs.is_empty(), "ACC test must only use LiDAR");
+        if matches!(acc_world.last_adas.drive_mode, 2 | 5 | 6) {
+            saw_acc_mode = true;
+        }
+        min_lead_dist = min_lead_dist.min(acc_world.last_adas.lead_distance);
+    }
+    println!(
+        "[PURE LIDAR ACC] final_speed={:.2}m/s min_lead_dist={:.1}m tracked={}",
+        acc_world.ego.speed, min_lead_dist, acc_world.last_adas.tracked_objects
+    );
+    assert_eq!(acc_world.collision_count, 0, "Collision during Pure-LiDAR ACC");
+    assert!(saw_acc_mode, "Expected ACC/braking response to LiDAR-tracked lead car");
+    assert!(
+        acc_world.ego.speed < 10.5,
+        "Ego did not slow for 6 m/s lead vehicle (speed={:.2})",
+        acc_world.ego.speed
+    );
+    acc_world.qnx.disconnect();
+
+    // 3. Pure-LiDAR Blind-Spot Monitor (right & left adjacent lane vehicles)
+    let mut bsm_world = make_lidar_world(0.0, true);
+    bsm_world.traffic.vehicles.clear();
+    bsm_world.traffic.pedestrians.clear();
+    bsm_world.traffic.cyclists.clear();
+    bsm_world.traffic.cones.clear();
+    bsm_world.traffic.signals.clear();
+    bsm_world.ego.speed = 10.0;
+    let eid_b = bsm_world.active_edges[bsm_world.route_cursor];
+    let (bx, bz, bh, _) = bsm_world
+        .net
+        .edges[eid_b]
+        .sample_at(bsm_world.current_s_on_edge - 2.0, 3.5);
+    bsm_world.traffic.vehicles.push(NpcVehicle {
+        id: 201,
+        edge_id: eid_b,
+        s: bsm_world.current_s_on_edge - 2.0,
+        lane_id: 2,
+        lane_f: 2.0,
+        speed: 10.0,
+        desired_speed: 10.0,
+        class: VehicleClass::Sedan,
+        style: DriverStyle::Normal,
+        x: bx,
+        z: bz,
+        heading: bh,
+        color_rgb: (200, 120, 80),
+        hold_timer_s: 0.0,
+        lc_cooldown_s: 99.0,
+        lifetime_s: 0.0,
+        is_temp_event: true,
+    });
+    let mut saw_right_bsm = false;
+    for _ in 0..25 {
+        bsm_world.tick_fixed(DT_60HZ);
+        if bsm_world.last_adas.right_mirror_blind_spot {
+            saw_right_bsm = true;
+            break;
+        }
+    }
+    assert!(saw_right_bsm, "Expected right BSM warning from Pure-LiDAR side cluster");
+    bsm_world.qnx.disconnect();
+
+    // 4. Pure-LiDAR Jaywalker [J] AEB Emergency Stop (0 collisions)
+    let mut jw_world = make_lidar_world(0.0, true);
+    jw_world.traffic.vehicles.clear();
+    jw_world.traffic.pedestrians.clear();
+    jw_world.traffic.cyclists.clear();
+    jw_world.traffic.cones.clear();
+    jw_world.traffic.signals.clear();
+    for _ in 0..270 {
+        jw_world.tick_fixed(DT_60HZ);
+    }
+    assert!(
+        jw_world.ego.speed > 10.0,
+        "Ego did not accelerate before jaywalker event (speed={:.2})",
+        jw_world.ego.speed
+    );
+    jw_world.trigger_jaywalker();
+
+    let mut saw_ped_aeb = false;
+    let mut min_speed_after = jw_world.ego.speed;
+    for _ in 0..320 {
+        jw_world.tick_fixed(DT_60HZ);
+        assert!(jw_world.last_obs.is_empty(), "Jaywalker test must be 100% Pure-LiDAR");
+        if matches!(jw_world.last_adas.drive_mode, 5 | 6) || jw_world.last_adas.brake > 0.6 {
+            saw_ped_aeb = true;
+        }
+        min_speed_after = min_speed_after.min(jw_world.ego.speed);
+    }
+    println!(
+        "[PURE LIDAR JAYWALKER] saw_aeb={} min_speed={:.2}m/s collisions={}",
+        saw_ped_aeb, min_speed_after, jw_world.collision_count
+    );
+    assert_eq!(jw_world.collision_count, 0, "Hit jaywalker in Pure-LiDAR mode!");
+    assert!(saw_ped_aeb, "AEB did not trigger for LiDAR-tracked jaywalker");
+    assert!(
+        min_speed_after < 2.5,
+        "Ego failed to brake hard for jaywalker (min_speed={:.2})",
+        min_speed_after
+    );
 }
