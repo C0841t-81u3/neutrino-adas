@@ -1,0 +1,4 @@
+QNX 8.0 Neutrino RTOS ADAS TCP/IPC Gateway (SCHED_FIFO prio 18)
+Usage: adas_gateway [--port PORT]
+Options:
+  --port PORT   TCP port for simulator connection (default: 9090)

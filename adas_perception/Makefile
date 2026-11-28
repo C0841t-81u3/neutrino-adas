@@ -1,4 +1,4 @@
-LIST=CPU
+LIST=OS
 
 ifndef QRECURSE
 QRECURSE=recurse.mk
@@ -7,4 +7,3 @@ QRDIR=$(dir $(QCONFIG))
 endif
 endif
 include $(QRDIR)$(QRECURSE)
-

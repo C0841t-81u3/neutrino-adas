@@ -1,0 +1,3 @@
+QNX 8.0 Neutrino RTOS ADAS Perception Server (SCHED_FIFO prio 22)
+Usage: adas_perception
+Attaches /dev/name/local/adas/perception and runs ForwardRadar + BlindSpotMonitor.

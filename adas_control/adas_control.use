@@ -1,0 +1,3 @@
+QNX 8.0 Neutrino RTOS ADAS Control Server (SCHED_FIFO prio 20)
+Usage: adas_control
+Attaches /dev/name/local/adas/control and runs BehaviorPlanner + Lateral/Longitudinal/Jerk/Signal control.
