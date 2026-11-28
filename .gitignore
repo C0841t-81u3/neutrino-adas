@@ -15,8 +15,10 @@ nto/x86_64/o/helloworld
 qnx-adas-os/nto/aarch64/o-le/helloworld
 qnx-adas-os/nto/x86_64/o/helloworld
 
-# Logs and scratch files
+# Logs, scorecard exports, and scratch files
 *.log
 *.7z
+*scorecard*.csv
+*scorecard*.json
 /tmp/
 .vscode/
