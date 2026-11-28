@@ -208,6 +208,19 @@ fn test_interactive_map_viewport_and_astar_routing() {
     for w in plan.edge_ids.windows(2) {
         assert_eq!(net.edges[w[0]].to_node, net.edges[w[1]].from_node);
     }
+
+    // A* routing when target is behind ego on the exact same edge (must loop cleanly without truncating)
+    let loop_plan = net
+        .plan_a_star(start_e, 180.0, start_e, 45.0)
+        .expect("A* must loop cleanly when goal is behind start_s on the same edge");
+    assert!(loop_plan.edge_ids.len() >= 3);
+    assert_eq!(loop_plan.edge_ids.first().copied(), Some(start_e));
+    assert_eq!(loop_plan.edge_ids.last().copied(), Some(start_e));
+    assert!(loop_plan.total_distance_m > 300.0);
+    assert!(loop_plan.polyline.len() >= 10);
+    for w in loop_plan.edge_ids.windows(2) {
+        assert_eq!(net.edges[w[0]].to_node, net.edges[w[1]].from_node);
+    }
 }
 
 #[test]

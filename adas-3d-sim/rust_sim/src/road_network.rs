@@ -697,11 +697,14 @@ impl RoadNetwork {
         let e_start = &self.edges[start_edge];
         let e_goal = &self.edges[goal_edge];
 
-        // 1. Same segment forward
-        if start_edge == goal_edge && goal_s >= start_s + 2.0 {
+        // 1. Same segment forward (avoid looping 1+ km around the block when goal is right at or ahead of ego)
+        if start_edge == goal_edge && goal_s >= start_s {
             let (gx, gz, _, _) = e_goal.sample_ref(goal_s);
-            let dist = goal_s - start_s;
-            let poly = self.sample_polyline(&[start_edge], start_s, goal_s, 8.0);
+            let dist = (goal_s - start_s).max(0.0);
+            let mut poly = self.sample_polyline(&[start_edge], start_s, goal_s, 8.0);
+            if poly.is_empty() {
+                poly.push((gx, gz));
+            }
             return Some(PlannedRoute {
                 edge_ids: vec![start_edge],
                 start_s,
@@ -738,9 +741,13 @@ impl RoadNetwork {
 
         let (gx, gz, _, _) = e_goal.sample_ref(goal_s);
         let heuristic = |eid: usize| -> f32 {
-            let e = &self.edges[eid];
-            let n = &self.nodes[e.to_node];
-            ((gx - n.x).powi(2) + (gz - n.z).powi(2)).sqrt()
+            if eid == goal_edge {
+                0.0
+            } else {
+                let e = &self.edges[eid];
+                let n = &self.nodes[e.to_node];
+                ((gx - n.x).powi(2) + (gz - n.z).powi(2)).sqrt()
+            }
         };
 
         let n_edges = self.edges.len();
@@ -798,14 +805,17 @@ impl RoadNetwork {
         if reached {
             let mut rev_path = Vec::new();
             let mut cur = goal_edge;
-            while cur != usize::MAX {
+            for _ in 0..=n_edges {
+                if cur == usize::MAX {
+                    break;
+                }
                 rev_path.push(cur);
-                if cur == start_edge {
+                if cur == start_edge && rev_path.len() > 1 {
                     break;
                 }
                 cur = parent[cur];
             }
-            if rev_path.last() == Some(&start_edge) {
+            if rev_path.len() > 1 && rev_path.last() == Some(&start_edge) {
                 rev_path.reverse();
                 let total_dist = best_g[goal_edge];
                 let poly = self.sample_polyline(&rev_path, start_s, goal_s, 8.0);
