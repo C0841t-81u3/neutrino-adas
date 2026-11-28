@@ -5,7 +5,7 @@ use crate::config::{MapMode, DT_60HZ};
 use crate::map_overlay::MapViewport;
 use crate::render_setup::SimWorldRes;
 use crate::road_network::RoadFeatureKind;
-use crate::scene_3d::DynamicPools;
+use crate::scene_3d::{DynamicPools, EgoAssetsReady};
 use crate::simulation::SimWorld;
 use crate::traffic::LightColor;
 use bevy::app::AppExit;
@@ -52,6 +52,7 @@ fn export_and_log(world: &SimWorld) {
 fn handle_hotkeys_and_step(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    ego_ready: Option<Res<EgoAssetsReady>>,
     mut world_res: ResMut<SimWorldRes>,
     mut ui_state: ResMut<SimUiState>,
     mut pools: ResMut<DynamicPools>,
@@ -168,15 +169,20 @@ fn handle_hotkeys_and_step(
         }
     }
 
-    let frame_dt = time.delta_secs().min(0.05);
-    ui_state.accumulator_s += frame_dt;
-    let mut substeps = 0u32;
-    while ui_state.accumulator_s >= DT_60HZ && substeps < 4 {
-        world.tick_fixed(DT_60HZ);
-        ui_state.accumulator_s -= DT_60HZ;
-        substeps += 1;
-    }
-    if substeps == 4 && ui_state.accumulator_s > DT_60HZ {
+    let is_ego_ready = ego_ready.as_ref().map(|r| r.0).unwrap_or(true);
+    if is_ego_ready {
+        let frame_dt = time.delta_secs().min(0.05);
+        ui_state.accumulator_s += frame_dt;
+        let mut substeps = 0u32;
+        while ui_state.accumulator_s >= DT_60HZ && substeps < 4 {
+            world.tick_fixed(DT_60HZ);
+            ui_state.accumulator_s -= DT_60HZ;
+            substeps += 1;
+        }
+        if substeps == 4 && ui_state.accumulator_s > DT_60HZ {
+            ui_state.accumulator_s = 0.0;
+        }
+    } else {
         ui_state.accumulator_s = 0.0;
     }
 
@@ -190,11 +196,13 @@ fn draw_ui_hud(
     mut contexts: EguiContexts,
     time: Res<Time>,
     diagnostics: Res<DiagnosticsStore>,
+    ego_ready: Option<Res<EgoAssetsReady>>,
     mut world_res: ResMut<SimWorldRes>,
     mut ui_state: ResMut<SimUiState>,
 ) {
     let ctx = contexts.ctx_mut();
     let world = &mut world_res.0;
+    let is_ego_ready = ego_ready.as_ref().map(|r| r.0).unwrap_or(true);
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
@@ -246,14 +254,19 @@ fn draw_ui_hud(
                                 .color(egui::Color32::WHITE),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mode_col = match world.last_adas.drive_mode {
-                                5 => egui::Color32::from_rgb(248, 113, 113),
-                                2 | 3 | 4 => egui::Color32::from_rgb(250, 204, 21),
-                                6 => egui::Color32::from_rgb(56, 189, 248),
-                                _ => egui::Color32::from_rgb(52, 211, 153),
+                            let (mode_txt, mode_col) = if !is_ego_ready {
+                                ("LOADING 3D CAR", egui::Color32::GOLD)
+                            } else {
+                                let col = match world.last_adas.drive_mode {
+                                    5 => egui::Color32::from_rgb(248, 113, 113),
+                                    2 | 3 | 4 => egui::Color32::from_rgb(250, 204, 21),
+                                    6 => egui::Color32::from_rgb(56, 189, 248),
+                                    _ => egui::Color32::from_rgb(52, 211, 153),
+                                };
+                                (world.last_adas.mode_name(), col)
                             };
                             ui.label(
-                                egui::RichText::new(world.last_adas.mode_name())
+                                egui::RichText::new(mode_txt)
                                     .size(13.0)
                                     .strong()
                                     .color(mode_col),

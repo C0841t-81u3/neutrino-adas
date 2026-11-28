@@ -3,8 +3,32 @@
 
 use crate::config::LANE_WIDTH_M;
 use crate::coordinate_mapper::{normalize_angle_rad, project_relative, right_vec, DeterministicRng};
-use crate::road_network::{JunctionType, RoadNetwork};
+use crate::road_network::{JunctionType, RoadFeatureKind, RoadNetwork};
 use crate::scenario_loader::WaymoScenario;
+
+/// Exact 2D oriented bounding-box overlap test between two NPC vehicles (with safety `pad_m`).
+pub fn vehicles_overlap(a: &NpcVehicle, b: &NpcVehicle, pad_m: f32) -> bool {
+    let al = 0.5 * a.class.length_m() + pad_m;
+    let aw = 0.5 * a.class.width_m() + pad_m;
+    let bl = 0.5 * b.class.length_m() + pad_m;
+    let bw = 0.5 * b.class.width_m() + pad_m;
+
+    let dh = normalize_angle_rad(b.heading - a.heading);
+    let cos_dh = dh.cos().abs();
+    let sin_dh = dh.sin().abs();
+
+    let (fwd_a, lat_a) = project_relative(a.x, a.z, a.heading, b.x, b.z);
+    let b_proj_fwd = bl * cos_dh + bw * sin_dh;
+    let b_proj_lat = bl * sin_dh + bw * cos_dh;
+    if fwd_a.abs() >= al + b_proj_fwd || lat_a.abs() >= aw + b_proj_lat {
+        return false;
+    }
+
+    let (fwd_b, lat_b) = project_relative(b.x, b.z, b.heading, a.x, a.z);
+    let a_proj_fwd = al * cos_dh + aw * sin_dh;
+    let a_proj_lat = al * sin_dh + aw * cos_dh;
+    fwd_b.abs() < bl + a_proj_fwd && lat_b.abs() < bw + a_proj_lat
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightColor {
@@ -649,15 +673,94 @@ impl TrafficDirector {
             sig.step(dt);
         }
 
-        // Snapshot positions for lock-free O(N^2) with N<=65 (~4000 pairs = ~12 microseconds in Rust!)
-        let snapshot: Vec<(usize, usize, f32, usize, f32, f32, f32, f32)> = self
+        let is_approaching = |net: &RoadNetwork, edge_id: usize, s: f32| -> bool {
+            let e = &net.edges[edge_id];
+            (e.total_length - s <= 26.0)
+                && net.outgoing[e.to_node].iter().any(|&nid| {
+                    let nf = net.edges[nid].feature;
+                    nf.is_junction_box() || nf == RoadFeatureKind::RoundaboutFlare
+                })
+        };
+
+        #[derive(Clone, Copy)]
+        struct NpcSnap {
+            id: usize,
+            edge_id: usize,
+            s: f32,
+            lane_id: usize,
+            speed: f32,
+            x: f32,
+            z: f32,
+            heading: f32,
+            len: f32,
+            wid: f32,
+            in_junction: bool,
+            is_flare: bool,
+            approaching_junction: bool,
+            turn_hint: i32,
+        }
+
+        let make_snap = |v: &NpcVehicle| -> NpcSnap {
+            let e = &net.edges[v.edge_id];
+            NpcSnap {
+                id: v.id,
+                edge_id: v.edge_id,
+                s: v.s,
+                lane_id: v.lane_id,
+                speed: v.speed,
+                x: v.x,
+                z: v.z,
+                heading: v.heading,
+                len: v.class.length_m(),
+                wid: v.class.width_m(),
+                in_junction: e.feature.is_junction_box(),
+                is_flare: e.feature == RoadFeatureKind::RoundaboutFlare,
+                approaching_junction: is_approaching(net, v.edge_id, v.s),
+                turn_hint: e.turn_hint,
+            }
+        };
+
+        // Strict asymmetric right-of-way: returns true iff `a` has priority over `b` (`b` yields to `a`).
+        let npc_has_priority = |a: &NpcSnap, b: &NpcSnap| -> bool {
+            let (b_fwd_in_a, b_lat_in_a) = project_relative(a.x, a.z, a.heading, b.x, b.z);
+            let (a_fwd_in_b, a_lat_in_b) = project_relative(b.x, b.z, b.heading, a.x, a.z);
+            let cos_dh = normalize_angle_rad(b.heading - a.heading).cos();
+            let lat_min = b_lat_in_a.abs().min(a_lat_in_b.abs());
+            if cos_dh > 0.55 && lat_min < 0.5 * (a.wid + b.wid) + 0.6 {
+                if a_fwd_in_b > 0.5 && b_fwd_in_a < -0.5 {
+                    return true;
+                }
+                if b_fwd_in_a > 0.5 && a_fwd_in_b < -0.5 {
+                    return false;
+                }
+            }
+            if a.in_junction != b.in_junction {
+                return a.in_junction;
+            }
+            if a.is_flare != b.is_flare {
+                return a.is_flare;
+            }
+            if (a.turn_hint == 0) != (b.turn_hint == 0) {
+                return a.turn_hint == 0;
+            }
+            if (a_fwd_in_b - b_fwd_in_a).abs() > 0.25 {
+                return a_fwd_in_b > b_fwd_in_a;
+            }
+            a.id < b.id
+        };
+
+        // Snapshot positions for lock-free O(N^2) with N<=65
+        let snapshot: Vec<NpcSnap> = self.vehicles.iter().map(make_snap).collect();
+        let prev_poses: Vec<(usize, f32, f32, f32, f32)> = self
             .vehicles
             .iter()
-            .map(|v| (v.id, v.edge_id, v.s, v.lane_id, v.speed, v.x, v.z, v.class.length_m()))
+            .map(|v| (v.edge_id, v.s, v.x, v.z, v.heading))
             .collect();
 
         for idx in 0..self.vehicles.len() {
             let mut v = self.vehicles[idx].clone();
+            let v_snap = snapshot[idx];
+            let v_near_j = v_snap.in_junction || v_snap.is_flare || v_snap.approaching_junction;
             v.lifetime_s += dt;
             v.lc_cooldown_s = (v.lc_cooldown_s - dt).max(0.0);
             if v.hold_timer_s > 0.0 {
@@ -665,30 +768,94 @@ impl TrafficDirector {
             }
 
             let cur_edge = &net.edges[v.edge_id];
-            // Check lead vehicle/ego in same lane + next edge segment
+            // Check lead vehicle/ego in same lane + cross-edge / intersection yield separation
             let mut min_gap = 70.0f32;
             let mut lead_speed = v.desired_speed;
 
-            for &(oid, oedge, os, olane, ospd, _, _, olen) in &snapshot {
-                if oid == v.id {
+            for o in &snapshot {
+                if o.id == v.id {
                     continue;
                 }
-                if oedge == v.edge_id && olane == v.lane_id && os > v.s {
-                    let gap = (os - v.s) - 0.5 * (v.class.length_m() + olen);
+                if o.edge_id == v.edge_id && o.lane_id == v.lane_id && o.s > v.s {
+                    let gap = (o.s - v.s) - 0.5 * (v_snap.len + o.len);
                     if gap < min_gap {
                         min_gap = gap.max(0.2);
-                        lead_speed = ospd;
+                        lead_speed = o.speed;
+                    }
+                    continue;
+                }
+
+                if (o.x - v.x).abs() > 34.0 || (o.z - v.z).abs() > 34.0 {
+                    continue;
+                }
+                let o_near_j = o.in_junction || o.is_flare || o.approaching_junction;
+                if !(v_near_j || o_near_j) {
+                    continue;
+                }
+
+                let (fwd, lat) = project_relative(v.x, v.z, v.heading, o.x, o.z);
+                let dh = normalize_angle_rad(o.heading - v.heading);
+                let cos_dh = dh.cos();
+                let sin_dh = dh.sin();
+                let o_proj_fwd = 0.5 * o.len * cos_dh.abs() + 0.5 * o.wid * sin_dh.abs();
+                let o_proj_lat = 0.5 * o.len * sin_dh.abs() + 0.5 * o.wid * cos_dh.abs();
+                let lat_corridor = 0.5 * v_snap.wid + o_proj_lat + 0.85;
+                let req_fwd_box = 0.5 * v_snap.len + o_proj_fwd;
+
+                if !npc_has_priority(o, &v_snap) {
+                    continue;
+                }
+
+                // 1. Direct forward corridor yield (junction box, edge handoff, or roundabout merge)
+                if fwd > 0.0 && fwd < 28.0 && lat.abs() < lat_corridor {
+                    let gap = (fwd - req_fwd_box).max(0.15);
+                    if gap < min_gap {
+                        min_gap = gap;
+                        lead_speed = (o.speed * cos_dh).max(0.0);
+                    }
+                }
+
+                // 2. Predictive cross-traffic intersection yield (2.3 s lookahead)
+                if v_near_j && o_near_j && cos_dh < 0.78 && fwd > -3.0 && fwd < 30.0 {
+                    let o_vx = o.speed * sin_dh;
+                    let o_vz = o.speed * cos_dh;
+                    let v_probe = v.speed.max(4.5);
+                    let mut conflict = false;
+                    for t in [0.35f32, 0.75, 1.15, 1.55, 1.95, 2.35] {
+                        let o_fwd_t = fwd + o_vz * t;
+                        let o_lat_t = lat + o_vx * t;
+                        let v_fwd_t = v_probe * t;
+                        if o_fwd_t > 0.0
+                            && o_lat_t.abs() < lat_corridor
+                            && (o_fwd_t - v_fwd_t).abs() < req_fwd_box + 2.2
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if conflict {
+                        let stop_gap = (fwd.max(1.5) - req_fwd_box - 1.4).max(0.2).min(11.0);
+                        if stop_gap < min_gap {
+                            min_gap = stop_gap;
+                            lead_speed = 0.0;
+                        }
                     }
                 }
             }
 
-            // Check ego vehicle if directly ahead of this NPC in corridor
+            // Check ego vehicle if directly ahead of this NPC in corridor (or crossing inside junction)
             let (e_fwd, e_lat) = project_relative(v.x, v.z, v.heading, ego_pos.0, ego_pos.1);
-            if e_fwd > 0.5 && e_fwd < 60.0 && e_lat.abs() < 1.75 {
-                let gap = e_fwd - 0.5 * (v.class.length_m() + 4.5);
+            let ego_dh = normalize_angle_rad(ego_heading - v.heading);
+            let ego_lat_lim = if v_near_j && ego_dh.cos() > -0.85 {
+                2.8
+            } else {
+                1.75
+            };
+            if e_fwd > 0.5 && e_fwd < 60.0 && e_lat.abs() < ego_lat_lim {
+                let gap = e_fwd - 0.5 * (v_snap.len + 4.5);
                 if gap < min_gap {
                     min_gap = gap.max(0.2);
-                    lead_speed = ego_speed;
+                    lead_speed = ego_speed.max(0.0) * ego_dh.cos().max(0.0);
                 }
             }
 
@@ -755,8 +922,8 @@ impl TrafficDirector {
                 } else {
                     1
                 };
-                let lane_clear_npcs = snapshot.iter().all(|&(oid, oedge, os, olane, _, _, _, _)| {
-                    oid == v.id || oedge != v.edge_id || olane != candidate_lane || (os - v.s).abs() > 18.0
+                let lane_clear_npcs = snapshot.iter().all(|o| {
+                    o.id == v.id || o.edge_id != v.edge_id || o.lane_id != candidate_lane || (o.s - v.s).abs() > 18.0
                 });
                 let lane_clear_ego = e_fwd.abs() > 18.0 || e_lat.abs() < 1.8; // Avoid cutting inside 18m of ego
                 if lane_clear_npcs && lane_clear_ego {
@@ -786,6 +953,44 @@ impl TrafficDirector {
             v.z = nz;
             v.heading = nh;
             self.vehicles[idx] = v;
+        }
+
+        // Post-step pairwise hard separation guard inside/approaching intersections
+        let n_veh = self.vehicles.len();
+        if n_veh > 1 {
+            let post_snaps: Vec<NpcSnap> = self.vehicles.iter().map(make_snap).collect();
+            let mut hold_flags = vec![false; n_veh];
+            for i in 0..n_veh {
+                for j in (i + 1)..n_veh {
+                    let si = &post_snaps[i];
+                    let sj = &post_snaps[j];
+                    if (si.x - sj.x).abs() > 14.0 || (si.z - sj.z).abs() > 14.0 {
+                        continue;
+                    }
+                    let near_j = si.in_junction
+                        || si.is_flare
+                        || si.approaching_junction
+                        || sj.in_junction
+                        || sj.is_flare
+                        || sj.approaching_junction;
+                    if near_j && vehicles_overlap(&self.vehicles[i], &self.vehicles[j], 0.45) {
+                        let yield_idx = if npc_has_priority(si, sj) { j } else { i };
+                        hold_flags[yield_idx] = true;
+                    }
+                }
+            }
+            for (idx, should_hold) in hold_flags.into_iter().enumerate() {
+                if should_hold {
+                    let (pe, ps, px, pz, ph) = prev_poses[idx];
+                    let v = &mut self.vehicles[idx];
+                    v.edge_id = pe;
+                    v.s = ps;
+                    v.x = px;
+                    v.z = pz;
+                    v.heading = ph;
+                    v.speed = 0.0;
+                }
+            }
         }
 
         // Prune expired temporary jam blockers far from ego

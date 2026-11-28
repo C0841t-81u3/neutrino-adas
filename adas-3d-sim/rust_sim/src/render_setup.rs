@@ -2,6 +2,7 @@
 
 use crate::simulation::SimWorld;
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
+use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
 use std::path::PathBuf;
@@ -62,6 +63,10 @@ impl Plugin for RenderSetupPlugin {
         let title = self.title.clone();
         app.add_plugins(
             DefaultPlugins
+                .set(LogPlugin {
+                    filter: "wgpu=error,naga=warn,bevy_gltf=error".to_string(),
+                    ..default()
+                })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title,

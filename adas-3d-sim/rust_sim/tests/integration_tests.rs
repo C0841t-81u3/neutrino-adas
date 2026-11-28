@@ -627,9 +627,14 @@ fn test_qnx_waymo_live_closed_loop_and_rollover() {
 #[test]
 fn test_bevy_scene_ecs_and_asset_resolution() {
     use bevy::prelude::*;
+    use bevy::render::primitives::Aabb;
+    use bevy::render::view::NoFrustumCulling;
     use qnx_rust_sim::config::ViewMode;
     use qnx_rust_sim::render_setup::{resolve_assets_dir, MainDriveCamera, SimWorldRes};
-    use qnx_rust_sim::scene_3d::Scene3dPlugin;
+    use qnx_rust_sim::scene_3d::{
+        EgoAssetsReady, FsdRibbonEntity, GroundFollower, LoadedAssets, RoadChunk, Scene3dPlugin,
+        StopBarEntity,
+    };
 
     let assets_dir = resolve_assets_dir();
     let assets_path = Path::new(&assets_dir);
@@ -665,8 +670,61 @@ fn test_bevy_scene_ecs_and_asset_resolution() {
     app.world_mut()
         .spawn((MainDriveCamera, Transform::IDENTITY));
 
+    // Verify EgoAssetsReady starts false while async glTF asset loads
+    assert!(
+        !app.world().resource::<EgoAssetsReady>().0,
+        "Ego motion must stay paused until ego glTF assets finish loading"
+    );
+
     // Step across 3D Mega10km, 2D Mega10km, and Waymo rollover to validate every ECS schedule & query
     app.update();
+
+    // Verify FSD ribbon, ground plane, and stop bar have NoFrustumCulling attached
+    {
+        use qnx_rust_sim::scene_3d::EgoAssetScene;
+        let w = app.world_mut();
+        let mut q_ego_assets = w.query_filtered::<Entity, With<EgoAssetScene>>();
+        assert_eq!(
+            q_ego_assets.iter(w).count(),
+            5,
+            "Expected 5 EgoAssetScene entities (chassis + 4 tires)"
+        );
+        let mut q_rib = w.query_filtered::<Entity, (With<FsdRibbonEntity>, With<NoFrustumCulling>)>();
+        assert_eq!(q_rib.iter(w).count(), 1, "FsdRibbonEntity must have NoFrustumCulling");
+        let mut q_gnd = w.query_filtered::<Entity, (With<GroundFollower>, With<NoFrustumCulling>)>();
+        assert_eq!(q_gnd.iter(w).count(), 1, "GroundFollower must have NoFrustumCulling");
+        let mut q_stop = w.query_filtered::<Entity, (With<StopBarEntity>, With<NoFrustumCulling>)>();
+        assert_eq!(q_stop.iter(w).count(), 1, "StopBarEntity must have NoFrustumCulling");
+
+        // Verify RoadChunks are spawned with Mesh3d children carrying valid Aabbs
+        let mut q_chunks = w.query_filtered::<Entity, With<RoadChunk>>();
+        assert!(q_chunks.iter(w).count() >= 4, "Expected RoadChunk entities in active world");
+        let mut q_chunk_meshes = w.query_filtered::<(&Mesh3d, &Aabb), Without<NoFrustumCulling>>();
+        assert!(
+            q_chunk_meshes.iter(w).count() >= 4,
+            "Expected road chunk child meshes with computed Aabb"
+        );
+
+        // Verify cull_mode == None on all road/marking/ribbon/stop-bar StandardMaterials
+        let loaded = w.resource::<LoadedAssets>();
+        let mats = w.resource::<Assets<StandardMaterial>>();
+        for (name, h) in [
+            ("asphalt", &loaded.mat_asphalt),
+            ("grass", &loaded.mat_grass),
+            ("sidewalk", &loaded.mat_sidewalk),
+            ("yellow", &loaded.mat_yellow_line),
+            ("white", &loaded.mat_white_line),
+            ("ribbon", &loaded.mat_ribbon),
+            ("stop_bar", &loaded.mat_stop_bar),
+        ] {
+            let m = mats.get(h).expect("Road material must exist");
+            assert!(
+                m.cull_mode.is_none(),
+                "Material '{name}' must have cull_mode: None for 3D + 2D top-down visibility"
+            );
+        }
+    }
+
     app.world_mut().resource_mut::<SimWorldRes>().0.config.view = ViewMode::View2D;
     app.update();
     {
@@ -675,4 +733,246 @@ fn test_bevy_scene_ecs_and_asset_resolution() {
         sw.0.regenerate_new_map(0, false);
     }
     app.update();
+}
+
+#[test]
+fn test_road_mesh_normals_and_vertical_layering() {
+    use bevy::math::Vec3;
+    use bevy::render::mesh::{Indices, Mesh, VertexAttributeValues};
+    use qnx_rust_sim::scene_3d::{
+        build_fsd_ribbon_mesh, build_network_chunk_meshes, build_tiled_plane_mesh, Y_ASPHALT,
+        Y_CURB, Y_FSD_RIBBON, Y_GRASS, Y_MARKING, Y_STOP_BAR,
+    };
+
+    fn assert_mesh_upward_ccw_and_height(
+        label: &str,
+        mesh: &Mesh,
+        expected_y: f32,
+        y_tol: f32,
+    ) -> usize {
+        let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("{label}: missing Float32x3 positions");
+        };
+        let Some(VertexAttributeValues::Float32x3(nrm)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("{label}: missing Float32x3 normals");
+        };
+        let Some(Indices::U32(idx)) = mesh.indices() else {
+            panic!("{label}: missing U32 indices");
+        };
+        assert!(!idx.is_empty(), "{label}: mesh must not be empty");
+        assert_eq!(idx.len() % 3, 0, "{label}: triangle list index count not divisible by 3");
+
+        for (vi, (p, n)) in pos.iter().zip(nrm.iter()).enumerate() {
+            assert!(
+                (p[1] - expected_y).abs() <= y_tol,
+                "{label}: vertex {vi} y={:.4} expected {:.4}",
+                p[1],
+                expected_y
+            );
+            assert!(
+                n[1] > 0.99 && n[0].abs() < 1e-4 && n[2].abs() < 1e-4,
+                "{label}: vertex {vi} ATTRIBUTE_NORMAL={n:?} does not point +Y"
+            );
+        }
+
+        let mut tris = 0usize;
+        for tri in idx.chunks_exact(3) {
+            let p0 = Vec3::from_array(pos[tri[0] as usize]);
+            let p1 = Vec3::from_array(pos[tri[1] as usize]);
+            let p2 = Vec3::from_array(pos[tri[2] as usize]);
+            let cross = (p1 - p0).cross(p2 - p0);
+            let len = cross.length();
+            assert!(len > 1e-6, "{label}: degenerate triangle encountered");
+            let geo_n = cross / len;
+            assert!(
+                geo_n.y > 0.99,
+                "{label}: triangle geometric normal {geo_n:?} must point +Y (CCW viewed from +Y)"
+            );
+            tris += 1;
+        }
+        tris
+    }
+
+    // 1. Verify strict vertical height ordering constants
+    assert!(
+        Y_GRASS < Y_CURB
+            && Y_CURB < Y_ASPHALT
+            && Y_ASPHALT < Y_MARKING
+            && Y_MARKING < Y_FSD_RIBBON
+            && Y_FSD_RIBBON < Y_STOP_BAR,
+        "Vertical layers must satisfy grass < curb < asphalt < markings < fsd_ribbon < stop_bar"
+    );
+    assert!((Y_GRASS - (-0.15)).abs() < 1e-5);
+    assert!((Y_CURB - 0.00).abs() < 1e-5);
+    assert!((Y_ASPHALT - 0.02).abs() < 1e-5);
+    assert!((Y_MARKING - 0.05).abs() < 1e-5);
+    assert!((Y_FSD_RIBBON - 0.08).abs() < 1e-5);
+    assert!((Y_STOP_BAR - 0.10).abs() < 1e-5);
+
+    // 2. Verify ground terrain plane
+    let grass_mesh = build_tiled_plane_mesh(620.0, 620.0, 48.0);
+    assert_eq!(assert_mesh_upward_ccw_and_height("grass_plane", &grass_mesh, 0.0, 1e-5), 2);
+
+    // 3. Verify Mega10km road chunks (curbs, asphalt, yellow centerline, white lines & crosswalks)
+    let mega_net = MegaMapGenerator::generate(1000);
+    let mega_chunks = build_network_chunk_meshes(&mega_net);
+    assert!(!mega_chunks.is_empty());
+    let mut mega_asphalt_tris = 0usize;
+    let mut mega_white_tris = 0usize;
+    let mut mega_yellow_tris = 0usize;
+    let mut mega_curb_tris = 0usize;
+    for ((gx, gz), ch) in &mega_chunks {
+        if let Some(ref m) = ch.sidewalk {
+            mega_curb_tris += assert_mesh_upward_ccw_and_height(&format!("mega_curb({gx},{gz})"), m, Y_CURB, 1e-4);
+        }
+        if let Some(ref m) = ch.asphalt {
+            mega_asphalt_tris += assert_mesh_upward_ccw_and_height(&format!("mega_asphalt({gx},{gz})"), m, Y_ASPHALT, 1e-4);
+        }
+        if let Some(ref m) = ch.white {
+            mega_white_tris += assert_mesh_upward_ccw_and_height(&format!("mega_white({gx},{gz})"), m, Y_MARKING, 1e-4);
+        }
+        if let Some(ref m) = ch.yellow {
+            mega_yellow_tris += assert_mesh_upward_ccw_and_height(&format!("mega_yellow({gx},{gz})"), m, Y_MARKING, 1e-4);
+        }
+    }
+    assert!(mega_asphalt_tris > 1000 && mega_white_tris > 500 && mega_yellow_tris > 500 && mega_curb_tris > 500);
+
+    // 4. Verify Waymo HD road chunks (asphalt, lane markings, zebra crosswalks, curbs)
+    let scenarios = load_scenarios_from_dir(Path::new("assets/scenarios")).unwrap();
+    for sc in &scenarios {
+        let wnet = RoadNetwork::from_waymo_scenario(sc);
+        let wchunks = build_network_chunk_meshes(&wnet);
+        assert!(!wchunks.is_empty());
+        let mut w_asphalt = 0usize;
+        let mut w_white = 0usize;
+        for ((gx, gz), ch) in &wchunks {
+            if let Some(ref m) = ch.sidewalk {
+                assert_mesh_upward_ccw_and_height(&format!("waymo_curb({gx},{gz})"), m, Y_CURB, 1e-4);
+            }
+            if let Some(ref m) = ch.asphalt {
+                w_asphalt += assert_mesh_upward_ccw_and_height(&format!("waymo_asphalt({gx},{gz})"), m, Y_ASPHALT, 1e-4);
+            }
+            if let Some(ref m) = ch.white {
+                w_white += assert_mesh_upward_ccw_and_height(&format!("waymo_white({gx},{gz})"), m, Y_MARKING, 1e-4);
+            }
+            if let Some(ref m) = ch.yellow {
+                assert_mesh_upward_ccw_and_height(&format!("waymo_yellow({gx},{gz})"), m, Y_MARKING, 1e-4);
+            }
+        }
+        assert!(w_asphalt > 50 && w_white > 10, "Waymo {} missing road/crosswalk triangles", sc.scenario_id);
+    }
+
+    // 5. Verify live FSD Trajectory Ribbon mesh (+Y normals & Y_FSD_RIBBON = 0.08)
+    let mut cfg = SimConfig::default();
+    cfg.qnx_host = "127.0.0.1".to_string();
+    cfg.qnx_port = 19999;
+    let world = SimWorld::new(cfg, true);
+    let ribbon_mesh = build_fsd_ribbon_mesh(&world);
+    let rib_tris = assert_mesh_upward_ccw_and_height("fsd_ribbon", &ribbon_mesh, Y_FSD_RIBBON, 1e-4);
+    assert!(rib_tris >= 16, "Expected multi-segment FSD ribbon, got {rib_tris} triangles");
+}
+
+#[test]
+fn test_npc_intersection_yield_no_overlap() {
+    use qnx_rust_sim::road_network::JunctionType;
+    use qnx_rust_sim::traffic::{vehicles_overlap, DriverStyle, NpcVehicle, TrafficDirector, VehicleClass};
+
+    let net = MegaMapGenerator::generate(1000);
+    let mut dir = TrafficDirector::new(1000, 0.0, &net);
+    dir.disable_random_events = true;
+    dir.vehicles.clear();
+
+    // Pick a Signal4Way intersection with orthogonal approaches (one N/S, one E/W)
+    let sig_idx = dir
+        .signals
+        .iter()
+        .position(|s| {
+            net.junctions[s.junction_id].kind == JunctionType::Signal4Way
+                && s.approaches.iter().any(|a| a.is_ns)
+                && s.approaches.iter().any(|a| !a.is_ns)
+        })
+        .expect("Expected Signal4Way intersection with orthogonal approaches");
+
+    let ns_app = dir.signals[sig_idx].approaches.iter().find(|a| a.is_ns).unwrap().clone();
+    let ew_app = dir.signals[sig_idx].approaches.iter().find(|a| !a.is_ns).unwrap().clone();
+
+    // Put a Truck inside/entering from N/S approach and a Sedan approaching perpendicular on E/W
+    // Force E/W green right as the N/S Truck enters the intersection box!
+    dir.signals[sig_idx].force_ns(LightColor::Red, 15.0);
+
+    let ns_edge = &net.edges[ns_app.edge_id];
+    let ns_s = (ns_edge.total_length - 1.0).max(5.0);
+    let (nx, nz, nh, _) = ns_edge.sample_lane(ns_s, 1);
+
+    let ew_edge = &net.edges[ew_app.edge_id];
+    let ew_s = (ew_edge.total_length - 12.0).max(5.0);
+    let (ex, ez, eh, _) = ew_edge.sample_lane(ew_s, 1);
+
+    dir.vehicles.push(NpcVehicle {
+        id: 1,
+        edge_id: ns_app.edge_id,
+        s: ns_s,
+        lane_id: 1,
+        lane_f: 1.0,
+        speed: 10.0,
+        desired_speed: 11.0,
+        class: VehicleClass::Truck,
+        style: DriverStyle::Normal,
+        x: nx,
+        z: nz,
+        heading: nh,
+        color_rgb: (200, 200, 200),
+        hold_timer_s: 0.0,
+        lc_cooldown_s: 10.0,
+        lifetime_s: 0.0,
+        is_temp_event: false,
+    });
+    dir.vehicles.push(NpcVehicle {
+        id: 2,
+        edge_id: ew_app.edge_id,
+        s: ew_s,
+        lane_id: 1,
+        lane_f: 1.0,
+        speed: 12.0,
+        desired_speed: 13.0,
+        class: VehicleClass::Sedan,
+        style: DriverStyle::Aggressive,
+        x: ex,
+        z: ez,
+        heading: eh,
+        color_rgb: (78, 124, 178),
+        hold_timer_s: 0.0,
+        lc_cooldown_s: 10.0,
+        lifetime_s: 0.0,
+        is_temp_event: false,
+    });
+
+    let jx = dir.signals[sig_idx].center_x;
+    let jz = dir.signals[sig_idx].center_z;
+
+    for tick in 0..480 {
+        dir.step(&net, (10_000.0, 10_000.0), 0.0, 0.0, &net.grand_tour_edges, 0, 0.0, DT_60HZ);
+        assert_eq!(dir.vehicles.len(), 2);
+        assert!(
+            !vehicles_overlap(&dir.vehicles[0], &dir.vehicles[1], 0.0),
+            "Cross-street NPCs overlapped at tick {tick}: truck=({:.2},{:.2}) sedan=({:.2},{:.2})",
+            dir.vehicles[0].x,
+            dir.vehicles[0].z,
+            dir.vehicles[1].x,
+            dir.vehicles[1].z
+        );
+    }
+
+    // Both vehicles must clear the intersection without deadlocking
+    for v in &dir.vehicles {
+        let d_j = ((v.x - jx).powi(2) + (v.z - jz).powi(2)).sqrt();
+        assert!(
+            d_j > 22.0,
+            "Vehicle {} deadlocked inside intersection at dist {:.1}m",
+            v.id,
+            d_j
+        );
+    }
 }
