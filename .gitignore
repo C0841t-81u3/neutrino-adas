@@ -9,11 +9,12 @@ __pycache__/
 # QNX build artifacts
 *.o
 *.dep
+*.pinfo
 helloworld
-nto/aarch64/o-le/helloworld
-nto/x86_64/o/helloworld
-qnx-adas-os/nto/aarch64/o-le/helloworld
-qnx-adas-os/nto/x86_64/o/helloworld
+qnx-adas-os/nto/aarch64/o-le/*
+qnx-adas-os/nto/x86_64/o/*
+qnx-adas-os/*/nto/aarch64/o-le/adas_*
+qnx-adas-os/*/nto/x86_64/o/adas_*
 
 # Logs, scorecard exports, and scratch files
 *.log

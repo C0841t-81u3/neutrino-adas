@@ -1,0 +1,4 @@
+QNX 8.0 Neutrino RTOS ADAS Safety Supervisor (SCHED_FIFO prio 28)
+Usage: adas_safety_supervisor [--port PORT]
+Options:
+  --port PORT   TCP gateway port passed to adas_gateway (default: 9090)
