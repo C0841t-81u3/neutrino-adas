@@ -79,8 +79,10 @@ ForwardScanResult ForwardRadar::scan(const VehicleState& ego, const std::vector<
         }
 
         // 4. Pro-Driver Tight Vehicle Corridor (Type 0, 1)
-        // Strictly reject adjacent-lane vehicles even around arches using 1.30m half-width.
-        if (std::abs(lat_rel) <= 1.30f) {
+        // Narrow static roadside objects (< 0.85m within 25m, e.g. shoulder cones) use 1.05m half-corridor;
+        // full cars/trucks use 1.30m half-width.
+        const float half_corridor = (fwd < 25.0f && obs.width > 0.0f && obs.width < 0.85f) ? 1.05f : 1.30f;
+        if (std::abs(lat_rel) <= half_corridor) {
             // Reject oncoming vehicles across narrow road dividers
             if (obs.speed < -2.0f && ego.speed > 1.0f && lat_rel < -1.05f) {
                 continue;
