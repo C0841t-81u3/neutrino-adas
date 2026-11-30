@@ -9,7 +9,7 @@
 
 A native **Rust + Bevy `0.15` + `bevy_egui`** closed-loop 3D autonomous driving simulator engineered to maintain **50–60 FPS on integrated graphics (Intel Core i3-6100U + Intel HD Graphics 520)**. Built as the real-time visualization, vehicle dynamics, sensor, and ScenarioNet environment client for the **4-process QNX Neutrino 8.0 RTOS safety kernel** in [`C0841t-8lu3/neutrino-adas`](https://github.com/C0841t-8lu3/neutrino-adas).
 
-<!-- Add 60s demo GIF/video here -->
+![Asterisk Live QNX 8.0 + 360° LiDAR Demo](assets/demo.gif)
 
 ---
 
@@ -125,7 +125,8 @@ Verified on **Intel Core i3-6100U + Intel HD Graphics 520**:
 ├── Cargo.toml                              # Crate manifest (qnx_rust_sim, Bevy 0.15, bevy_egui 0.33)
 ├── Cargo.lock                              # Locked dependency versions
 ├── assets/
-│   ├── models/                             # MetaDrive .gltf vehicles, pedestrian, bicycle, cone, traffic lights
+│   ├── demo.gif                            # Live QNX 8.0 + 360° LiDAR 3D/2D/Nav demo capture
+│   ├── models/                             # MetaDrive .gltf vehicles, pedestrian, bicycle, cone, lights
 │   ├── textures/                           # Asphalt, grass, and sidewalk textures
 │   └── scenarios/                          # Exported Waymo ScenarioNet JSON scenes
 ├── tools/

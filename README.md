@@ -9,7 +9,7 @@
 
 A deterministic autonomous driving stack split across a **4-process BlackBerry QNX Neutrino 8.0 microkernel RTOS** (`SCHED_FIFO` real-time scheduling, `MsgSend`/`MsgReceive`/`MsgReply` IPC, and live `kill -9` supervisor recovery) and a **native Rust / Bevy `0.15` 3D simulator** (`TCP_NODELAY` CRC-32 binary framing, 360° 180-ray LiDAR, ScenarioNet Waymo HD maps, and a ~10+ km procedural network). Engineered to run closed-loop at **50–60 FPS on an Intel Core i3-6100U + Intel HD Graphics 520** host alongside a live QNX 8.0 QEMU-KVM target.
 
-<!-- Add 60s demo GIF/video here -->
+![Neutrino ADAS Live QNX 8.0 + 360° LiDAR Demo](adas-3d-sim/assets/demo.gif)
 
 ---
 
@@ -221,6 +221,7 @@ ssh qnxuser@192.168.122.62 "tail -n 10 /tmp/qnx_adas/supervisor.log"
 │   ├── Cargo.toml                          # Crate manifest (qnx_rust_sim)
 │   ├── Cargo.lock                          # Locked dependency graph
 │   ├── assets/
+│   │   ├── demo.gif                        # Live QNX 8.0 + 360° LiDAR 3D/2D/Nav demo capture
 │   │   ├── models/                         # MetaDrive .gltf vehicles, pedestrian, bicycle, cone, lights
 │   │   ├── textures/                       # Asphalt, grass, and sidewalk textures
 │   │   └── scenarios/                      # Exported Waymo ScenarioNet JSON clips
